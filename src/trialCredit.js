@@ -64,8 +64,8 @@ export const TRIAL_GRANT_USD =
  * fit under this ceiling routes to BYOK instead of drawing our key — the correct posture for a $5 welcome
  * (we don't fund a >$6-worst-case single run on the free credit). Net: an install's managed spend is
  * bounded at ~$6 — not a hard mid-run clamp, so a CHEAP surface admitted while under-ceiling can still
- * reconcile a tiny estimate→actual tail past it (breakdown ≤$0.24 / plan / regen / distill / cycle-repair;
- * these charge ≤ their estimate so the tail is cents). Override with MANAGED_HARD_CEILING_USD on prod
+ * reconcile a tiny estimate→actual tail past it (breakdown ≤~$0.50 / plan / regen / distill / cycle-repair;
+ * the tail is the gap between one run's estimate and its actual). Override with MANAGED_HARD_CEILING_USD on prod
  * (recommended: set it explicitly to 6 — or 5 for the tightest cap — so a grant typo can't scale it).
  */
 export const TRIAL_HARD_CEILING_USD =
@@ -78,9 +78,13 @@ export const TRIAL_HARD_CEILING_USD =
 // Grounded in the measured cost reality (memory/monetization-strategy): breakdown avg $0.118 /
 // max $0.24; a plan is a single ranking call (cheaper). Test-gen has a real pre-flight projector
 // (anthropic_client.projectTestCaseCost) so it does NOT use a flat constant.
-export const BREAKDOWN_EST_USD = 0.24;
-export const PLAN_EST_USD = 0.1;
-export const REGEN_EST_USD = 0.1;
+// ⚠ 2026-12-18, Opus 5.5: RE-SCALED from the Sonnet 4.6 measurements, not yet re-measured — ×1.33
+// price, up to ~×1.35 tokens for the same text (newer tokenizer), plus thinking billed as output.
+// PLAN covers the capped worst case up to 100 features. Re-ground all three on
+// echoed DEV runs.
+export const BREAKDOWN_EST_USD = 0.5;
+export const PLAN_EST_USD = 0.28;
+export const REGEN_EST_USD = 0.2;
 /**
  * ⭐ PER-STEP distill estimate — the admission figure for ONE distillStep call, and (via
  * `distillRunEstimateUsd` below) the ONLY input to the whole-run admission figure too.
@@ -116,20 +120,20 @@ export const REGEN_EST_USD = 0.1;
  *      instruction+userAsk (3,908 — `glossary`) + the "Text:\n---\n…\n---" wrapper ≈ 5.6K ASCII bytes.
  *      Allow 10,000 tokens (~2× headroom, so editing the prompts cannot silently break the bound).
  *   5. Price it as the code does — estimateCost(usage, MODEL_FALLBACK, { batch: false }): distill is a
- *      SYNC Haiku 4.5 call, NOT batched, so no 50% batch discount. Haiku sync = $1.00/MTok in, $5.00/MTok out.
- *      Input ≤ 130,000 tok → $0.130.  Output ≤ 800 tok (the largest DISTILL_CATEGORIES.maxTokens, a hard
- *      `max_tokens` cap) → $0.004.  WORST CASE ≤ $0.134  →  rounded UP to $0.14.
+ *      SYNC Sonnet 5.5 call, NOT batched, so no 50% batch discount. Sonnet 5.5 sync = $2.00/MTok in, $10.00/MTok out.
+ *      Input ≤ 130,000 tok → $0.260.  Output ≤ 800 tok (the largest DISTILL_CATEGORIES.maxTokens, a hard
+ *      `max_tokens` cap) → $0.008.  WORST CASE ≤ $0.268  →  rounded UP to $0.27.
  *
- * The reserve this asks of a $5 grant is ~$0.84 for a 6-category run (see distillRunEstimateUsd) while a
- * typical English run really costs ~$0.10 — deliberate: over-estimating only routes a nearly-spent trial
+ * The reserve this asks of a $5 grant is ~$1.62 for a 6-category run (see distillRunEstimateUsd) while a
+ * typical English run really costs ~$0.20 — deliberate: over-estimating only routes a nearly-spent trial
  * user to BYOK slightly early (graceful, and the endgame anyway), while under-estimating breaks the
  * completion invariant and spends past the grant. The hold is reconciled to the echoed ACTUAL at settle,
  * so a conservative figure gates admission WITHOUT over-charging anyone. ⭐ THE LEVER if that reserve ever
  * proves too tight: clip by UTF-8 BYTES rather than UTF-16 code units (Buffer.byteLength) — that alone
- * collapses step 3 to ≤ 40,000 tokens and the bound to ~$0.05/step. It is a product call (non-Latin users
+ * collapses step 3 to ≤ 40,000 tokens and the bound to ~$0.11/step. It is a product call (non-Latin users
  * would get less text distilled per run), so it is NOT taken here.
  */
-export const DISTILL_STEP_EST_USD = 0.14;
+export const DISTILL_STEP_EST_USD = 0.27;
 
 /**
  * ⭐ WHOLE-RUN distill estimate — the SESSION admission figure, DERIVED from the per-step figure.
@@ -144,9 +148,9 @@ export const DISTILL_STEP_EST_USD = 0.14;
  * and however many categories the pipeline grows.
  *
  * CONSEQUENCE — the per-step gate becomes a genuine BACKSTOP rather than a second, stricter admission
- * test. Admitted with `available ≥ n × stepEst`, and with the per-step WORST CASE ($0.134, derived
- * above) at or below `stepEst` ($0.14), the credit left before step k is `available − Σ(actual so far)`
- * ≥ `n×0.14 − (k−1)×0.134` ≥ `0.14` for every k ≤ n=6 — so a run that is admitted can always finish on
+ * test. Admitted with `available ≥ n × stepEst`, and with the per-step WORST CASE ($0.268, derived
+ * above) at or below `stepEst` ($0.27), the credit left before step k is `available − Σ(actual so far)`
+ * ≥ `n×0.27 − (k−1)×0.268` ≥ `0.27` for every k ≤ n=6 — so a run that is admitted can always finish on
  * its own. ⚠ That chain is only as good as `stepEst ≥ the real per-step cost`: if the per-step figure is
  * ever lowered below its worst-case derivation, THIS guarantee is what breaks first (silently — the
  * symptom is a user blocked mid-pipeline after we already paid for the earlier steps). The per-step gate
@@ -161,7 +165,7 @@ export function distillRunEstimateUsd(stepCount) {
   // per-step gate still guards every subsequent call, and a 0 estimate would be read as "cannot price
   // this run" and block outright (managedRunBlocker), dead-ending a legitimate user on a code bug.
   const n = Number.isInteger(stepCount) && stepCount > 0 ? stepCount : 1;
-  return Math.round(DISTILL_STEP_EST_USD * n * 1e6) / 1e6; // kill float dust (0.14×6 = 0.8400000000000001)
+  return Math.round(DISTILL_STEP_EST_USD * n * 1e6) / 1e6; // kill float dust (e.g. 0.14×6 = 0.8400000000000001)
 }
 
 /**

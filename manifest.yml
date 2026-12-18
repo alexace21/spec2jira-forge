@@ -102,7 +102,7 @@ permissions:
     fetch:
       # v3.0.0 pivot 2026-05-28: replaced customer-hosted backend
       # (https://api.spec2jira.com — Qwen 14B GGUF on NVIDIA GPU) с
-      # direct Anthropic API call (Claude Sonnet 4.6 + structured
+      # direct Anthropic API call (Claude Opus 5.5 + structured
       # outputs). BYOK pattern — customer provides own API key via
       # Settings UI, stored in Forge KVS secret storage.
       #
