@@ -10,10 +10,11 @@
 // tile and a strip that each compute the same fact drift into a contradiction). Pure, no React, no resolvers —
 // testable offline (prototype/test_settings_view.mjs).
 
-// Honest per-breakdown cost anchor (bill-shock fear). Sourced from usage.js comments (~$0.118 avg / ~$0.24
-// max per breakdown; corroborated ~$0.14/22-feat in anthropic_client.js). A static honest FE constant — NOT
+// Honest per-breakdown cost anchor (bill-shock fear). ⚠ PROVISIONAL for
+// Opus 5.5 (2026-12-18): re-scaled from the Sonnet 4.6 measurements (~$0.118 avg / ~$0.24 max) for the higher
+// price, the newer tokenizer and thinking — replace with echoed DEV runs. A static honest FE constant — NOT
 // the customer's actual recent spend (that is post-run only, T3).
-export const COST_ANCHOR = { typical: "~$0.12", max: "~$0.24" };
+export const COST_ANCHOR = { typical: "~$0.25", max: "~$0.50" };
 
 // ── 1. License gate ─────────────────────────────────────────────────────────
 // getUsage returns { allowed, ... } or { error:'usage_unavailable' }. allowed is FALSE only for the
