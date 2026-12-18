@@ -7,13 +7,14 @@
  *   - Returns Forge-friendly result shape consumable by resolver
  *   - Console.log/error wrap для Forge logs visibility
  *
- * Anthropic API verified surface (2026-05-27):
+ * Anthropic API surface (2026-12-18; model ids + prices live in anthropic_models.js):
  *   - Endpoint: POST https://api.anthropic.com/v1/messages
  *   - anthropic-version header: 2023-06-01 (stable)
- *   - Sonnet 4.6: 1M context, 64k max output, $3/$15 per MTok
- *   - Haiku 4.5 fallback: 200k context, $1/$5 per MTok
- *   - Structured outputs: output_config.format = json_schema (GA on 4.6)
- *   - Prompt caching: cache_control.type = ephemeral (1024 token min on 4.6)
+ *   - Opus 5.5 (primary) / Sonnet 5.5 (fallback): 1M context, 128k max output
+ *   - Both think by default: thinking counts toward max_tokens and is billed as output, and
+ *     the answer is NOT content[0] — read it with messageText()
+ *   - Structured outputs: output_config.format = json_schema
+ *   - Prompt caching: cache_control.type = ephemeral
  *
  * Phase 1.5 empirical validation gate PASSED 2026-05-28:
  *   DocApproval: 22 features / 16 deps / 50 concerns / 151 sec / $0.14
@@ -23,6 +24,7 @@ import { kvs } from '@forge/kvs';
 
 import { BREAKDOWN_SCHEMA, SYSTEM_PROMPT, buildProjectContextSystemText, TEST_CASE_SCHEMA, TEST_CASE_SYSTEM_PROMPT, buildTestCaseUserPrompt, buildSpecSourceSystemText, PLAN_RANKING_SCHEMA, PLAN_RANKING_SYSTEM_PROMPT, buildPlanRankingUserPrompt } from './prompts.js';
 import { parseTestCaseResult } from './testcases.js';
+import { MODEL_PRIMARY, MODEL_FALLBACK, BATCH_EFFORT, ratesFor, noThinkingParams, messageText } from './anthropic_models.js';
 import { planRankingMaxTokens } from './planner.js'; // single source of truth for the ranking max_tokens (matches estimatePlanCost)
 
 // ── Constants ──────────────────────────────────────────────
@@ -31,8 +33,8 @@ const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_BATCHES_URL = 'https://api.anthropic.com/v1/messages/batches';
 const ANTHROPIC_VERSION = '2023-06-01';
 
-export const MODEL_PRIMARY = 'claude-sonnet-4-6';
-export const MODEL_FALLBACK = 'claude-haiku-4-5';
+// Re-exported so index.js keeps one import site for the client.
+export { MODEL_PRIMARY, MODEL_FALLBACK };
 
 // Output cap for the per-Story test-case Sonnet batch. 8000 tokens: headroom for the
 // richest/monster stories. Batch is async so the 25s resolver limit binds ONLY on the
@@ -48,25 +50,30 @@ export const MODEL_FALLBACK = 'claude-haiku-4-5';
 // = more batch requests, each independently capped). CEILING, not a target — normal stories cost the
 // same; tracks the case ceiling (raise together). Poll-scale: docs §5 #4 — chunked poll is the
 // >50-dense-story follow-up.
-export const TC_MAX_OUTPUT_TOKENS = 24000;
+// 32000 (24000→32000, 2026-12-18, Opus 5.5): thinking now counts toward the cap and the newer
+// tokenizer spends up to ~1.35× the tokens on the same text. ⚠ Every raise also raises the
+// "up to ~$X" quote and, through it, the trial-credit admission gate.
+export const TC_MAX_OUTPUT_TOKENS = 32000;
 
 // Feed-side char cap for the shared SOURCE SPECIFICATION block injected into the test-case
 // batch (one cache-write + N-1 cache-reads). Exported so the v6 cost PROJECTOR clamps the
 // spec-source input identically to what submitTestCaseBatch actually sends — no estimate drift.
 export const TC_SPEC_SOURCE_MAX_CHARS = 80000;
 
-// Output cap. Sonnet 4.6's max output is 64K tokens — we use ALL of it for
-// maximum headroom (it is a CEILING, not a target: a small spec still emits a
-// small breakdown, so the larger cap costs nothing on normal specs). Sizing:
+// Output cap: 96K (64K→96K, 2026-12-18, Opus 5.5) = the same visible breakdown the old 64K held,
+// re-sized for the newer tokenizer (up to ~1.35× the tokens) plus thinking, which counts toward
+// the cap. Deliberately below the model's 128K: a much larger breakdown would not fit the ~240KB
+// KVS value limit. It is a CEILING, not a target (a small spec still emits a small breakdown,
+// so the larger cap costs nothing on normal specs). Sizing, measured on Sonnet 4.6:
 //   - CLM spec: 28K chars input → 9K output
 //   - Spec2jira spec: 101K chars (~17K words) → ~32.5K output
 // Empirically ~1.9K output tokens per 1K spec words. Real-world specs run
 // ~3K–11K words → ~6K–21K output — comfortably under this cap; a single
 // breakdown covers the largest specs seen in practice. A spec dense enough to
-// STILL exceed 64K is salvaged (complete features recovered) and the user is
+// STILL exceed the cap is salvaged (complete features recovered) and the user is
 // warned via truncation_note (split the spec per the message). Batch pricing
 // (~50% off) keeps the larger ceiling cheap.
-const MAX_OUTPUT_TOKENS = 64000;
+const MAX_OUTPUT_TOKENS = 96000;
 
 // KVS secret key для customer's BYOK Anthropic API key.
 // Set via kvs.setSecret(KVS_API_KEY_NAME, ...) от Settings UI resolver.
@@ -279,13 +286,8 @@ export async function testConnection(apiKey = null) {
  * Estimate cost of a Claude call в USD от its token usage.
  * Used by tier enforcement + (v6) the customer-facing cost-transparency surface.
  *
- * Sonnet 4.6 pricing (verified 2026-05-27, standard/sync rates):
- *   Base input: $3.00 / MTok | Cache write 5m: $3.75 | Cache read: $0.30
- *   Output: $15.00
- *
- * Haiku 4.5 pricing:
- *   Base input: $1.00 / MTok | Cache write: $1.25 | Cache read: $0.10
- *   Output: $5.00
+ * Rates per model: anthropic_models.js (ratesFor). Thinking is billed as output and is already
+ * inside usage.output_tokens.
  *
  * ⭐ v6 — `opts.batch`: the Message Batches API is 50% of standard prices on ALL
  * token usage (confirmed Anthropic API ref). BOTH breakdown AND test-case generation
@@ -296,9 +298,7 @@ export async function testConnection(apiKey = null) {
  */
 export function estimateCost(usage, model = MODEL_PRIMARY, { batch = false } = {}) {
   const f = batch ? 0.5 : 1; // Batches API = 50% of standard prices, on every bucket
-  const base = model.startsWith('claude-haiku')
-    ? { input: 1.0, cache_write: 1.25, cache_read: 0.1, output: 5.0 }
-    : { input: 3.0, cache_write: 3.75, cache_read: 0.3, output: 15.0 };
+  const base = ratesFor(model);
   const rates = {
     input: base.input * f,
     cache_write: base.cache_write * f,
@@ -368,9 +368,12 @@ const TC_USER_BASE_TOKENS = 500; // per-story user-prompt scaffold (buildTestCas
 const TC_INPUT_TOKENS_PER_AC = 120; // per-AC input text in the user block
 const TC_OUTPUT_BASE_TOKENS = 400; // per-story output floor scaffold
 const TC_OUTPUT_TOKENS_PER_AC = 700; // ~one scenario cluster of output per AC
+// EXPECTED thinking per story (billed as output). PROVISIONAL like the rest of this block: a guess until
+// echoed Opus 5.5 runs exist, but zero would be certainly wrong on a model that always thinks.
+const TC_EXPECTED_THINKING_TOKENS = 1500;
 const TC_OUTPUT_FLOOR_TOKENS = 600; // a story always emits at least this much
 // Cap the EXPECTED per-story output strictly BELOW the per-story output ceiling so expected < upper
-// ALWAYS holds (even an extreme-AC story never quotes the 24K ceiling as its EXPECTED value). The
+// ALWAYS holds (even an extreme-AC story never quotes the full ceiling as its EXPECTED value). The
 // UPPER bound is the full ceiling (TC_MAX_OUTPUT_TOKENS), so it is a genuine worst-case the echo
 // can never exceed (see the upper-output assignment below).
 const TC_EXPECTED_OUTPUT_CAP = Math.floor(TC_MAX_OUTPUT_TOKENS * 0.85);
@@ -404,7 +407,7 @@ export function projectTestCaseCost({ storyACcounts = [], specSourceChars = 0, m
     acTotal += ac;
     userInputTokens += TC_USER_BASE_TOKENS + ac * TC_INPUT_TOKENS_PER_AC;
     const expOut = Math.min(
-      Math.max(TC_OUTPUT_BASE_TOKENS + ac * TC_OUTPUT_TOKENS_PER_AC, TC_OUTPUT_FLOOR_TOKENS),
+      TC_EXPECTED_THINKING_TOKENS + Math.max(TC_OUTPUT_BASE_TOKENS + ac * TC_OUTPUT_TOKENS_PER_AC, TC_OUTPUT_FLOOR_TOKENS),
       TC_EXPECTED_OUTPUT_CAP, // expected stays below the ceiling so expected < upper always
     );
     expectedOutputTokens += expOut;
@@ -528,6 +531,7 @@ export async function submitBreakdownBatch({
             },
           ],
           output_config: {
+            effort: BATCH_EFFORT,
             format: {
               type: 'json_schema',
               schema: BREAKDOWN_SCHEMA,
@@ -707,7 +711,7 @@ export async function fetchBatchResults(resultsUrl, customId, apiKeyOverride = n
   }
 
   const truncated = message.stop_reason === 'max_tokens';
-  const outputText = message.content?.[0]?.text || '';
+  const outputText = messageText(message);
 
   let breakdown;
   try {
@@ -739,7 +743,7 @@ export async function fetchBatchResults(resultsUrl, customId, apiKeyOverride = n
     }
     return {
       error: 'parse_failed',
-      detail: `Structured output returned invalid JSON. Raw: ${outputText.substring(0, 300)}`,
+      detail: `Structured output returned invalid JSON (stop_reason=${message.stop_reason}, blocks=${(message.content || []).map((b) => b?.type).join('+') || 'none'}). Raw: ${outputText.substring(0, 300)}`,
       usage: message.usage,
     };
   }
@@ -892,6 +896,7 @@ export async function submitTestCaseBatch({ stories, allStories, siblingNames, s
         },
       ],
       output_config: {
+        effort: BATCH_EFFORT,
         format: {
           type: 'json_schema',
           schema: TEST_CASE_SCHEMA,
@@ -1052,7 +1057,7 @@ export async function fetchTestCaseResults(resultsUrl, stampedStories, apiKey) {
     // → sentinel { error: 'truncated' } ('parse_failed' stays for NON-truncated failures).
     const truncated = message.stop_reason === 'max_tokens';
 
-    const outputText = message.content?.[0]?.text || '';
+    const outputText = messageText(message);
     let parsed;
     try {
       parsed = typeof outputText === 'string' ? JSON.parse(outputText) : outputText;
@@ -1129,7 +1134,7 @@ You cannot charge a subscription without payment rails (Subscription→Payment i
  * @param {{cyclePath: string[], features: Array<object>, apiKey: string, model?: string}} args
  * @returns {Promise<{cut_from?, cut_to?, uncertain?, reason?, error?, detail?}>}
  */
-export async function resolveDependencyCycle({ cyclePath, features, apiKey, model }) {
+export async function resolveDependencyCycle({ cyclePath, features, apiKey, model = MODEL_FALLBACK }) {
   if (!apiKey) return { error: 'not_configured' };
   if (!Array.isArray(cyclePath) || cyclePath.length < 2) return { error: 'bad_cycle' };
 
@@ -1158,8 +1163,9 @@ Identify the single softest edge to cut so the cycle is broken.`;
         'X-Api-Key': apiKey,
       },
       body: JSON.stringify({
-        model: model || MODEL_PRIMARY,
+        model,
         max_tokens: 500,
+        ...noThinkingParams(model),
         system: CYCLE_RESOLVE_SYSTEM,
         messages: [{ role: 'user', content: userPrompt }],
         output_config: { format: { type: 'json_schema', schema: CYCLE_RESOLVE_SCHEMA } },
@@ -1180,7 +1186,7 @@ Identify the single softest edge to cut so the cycle is broken.`;
     return { error: 'parse_failed', detail: String(e?.message || e) };
   }
 
-  const text = data?.content?.[0]?.text || '';
+  const text = messageText(data);
   try {
     const parsed = JSON.parse(text);
     // usage attached (additive) so the $5 managed trial credit can meter cycle-repair spend on our key.
@@ -1219,7 +1225,7 @@ export async function submitPlanRankingBatch({ rows, globals, specSummary, specC
           max_tokens: planRankingMaxTokens(list.length),
           system: PLAN_RANKING_SYSTEM_PROMPT,
           messages: [{ role: 'user', content: buildPlanRankingUserPrompt({ rows: list, globals, specSummary, specConcerns }) }],
-          output_config: { format: { type: 'json_schema', schema: PLAN_RANKING_SCHEMA } },
+          output_config: { effort: BATCH_EFFORT, format: { type: 'json_schema', schema: PLAN_RANKING_SCHEMA } },
         },
       },
     ],
@@ -1280,7 +1286,8 @@ export async function fetchPlanRankingResults(resultsUrl, customId, apiKeyOverri
   }
   const message = result.message;
   if (!message) return { error: 'no_message', detail: 'Result row missing message field.' };
-  const outputText = message.content?.[0]?.text || '';
+  if (message.stop_reason === 'refusal') return { error: 'refused', detail: 'Anthropic declined to rank these features.', usage: message.usage };
+  const outputText = messageText(message);
   let parsed;
   try { parsed = JSON.parse(outputText); } catch (_) { return { error: 'parse_failed', detail: String(outputText).slice(0, 200), usage: message.usage }; }
   return { ranking: Array.isArray(parsed?.ranking) ? parsed.ranking : [], usage: message.usage, model: message.model };
@@ -1416,9 +1423,8 @@ export function trimToBudget(text, max) {
  * orchestrated by the resolvers (startDistillSession/distillStep, mirroring the chunked
  * JIRA push) — this is the per-category unit of work. system = the shared preamble + the
  * category's instruction; user = the category's userAsk + the (clipped) full input. Runs
- * on HAIKU (not Sonnet) + SYNC (not the async Batches API): a focused call is small
- * (~3-13s) and fits comfortably inside the 25-sec resolver budget (gotcha #4), where sync
- * Sonnet on the full input exceeded it and the Batches API was too slow (~11 min) for an
+ * on MODEL_FALLBACK + SYNC (not the async Batches API): a focused call is small and fits the
+ * 25-sec resolver budget (gotcha #4), where the Batches API was too slow (~11 min) for an
  * interactive button. The result is a strong DRAFT — the user reviews + edits before save
  * (human-in-the-loop, §7). The content is NEVER logged (keeps "Log End-User Data: No" true).
  *
@@ -1426,7 +1432,7 @@ export function trimToBudget(text, max) {
  *   category = one DISTILL_CATEGORIES entry { key, label, maxTokens, instruction, userAsk }
  * @returns {Promise<{section?:string, truncated?:boolean, error?:string, detail?:string}>}
  */
-export async function distillCategory({ text, category, apiKey, model }) {
+export async function distillCategory({ text, category, apiKey, model = MODEL_FALLBACK }) {
   if (!apiKey) return { error: 'not_configured', detail: 'API key not configured.' };
   if (!category || !category.instruction) return { error: 'bad_category', detail: 'No distill category provided.' };
   const input = String(text || '').trim();
@@ -1445,12 +1451,13 @@ export async function distillCategory({ text, category, apiKey, model }) {
         'X-Api-Key': apiKey,
       },
       body: JSON.stringify({
-        // Haiku (not Sonnet): a single focused category call fits well inside the 25-sec
-        // resolver budget (gotcha #4); sync Sonnet on the full input exceeded it and the
-        // async batch was too slow (~11 min) for a button. Each result is a human-reviewed
-        // DRAFT (§7), so Haiku's quality suffices. Single revert lever if ever needed: model.
-        model: model || MODEL_FALLBACK,
+        // The FALLBACK model, thinking off: one focused category call has to fit the 25-sec
+        // resolver budget (gotcha #4), and category.maxTokens is sized for the answer alone.
+        // The async batch was too slow (~11 min) for a button. Each result is a human-reviewed
+        // DRAFT (§7). Single revert lever if ever needed: model.
+        model,
         max_tokens: category.maxTokens,
+        ...noThinkingParams(model),
         system: `${DISTILL_SHARED_PREAMBLE}\n\n${category.instruction}`,
         messages: [
           { role: 'user', content: `${category.userAsk}\n\nText:\n---\n${clippedInput}\n---` },
@@ -1477,7 +1484,12 @@ export async function distillCategory({ text, category, apiKey, model }) {
     return { error: 'parse_failed', detail: String(e?.message || e) };
   }
 
-  let section = (data?.content?.[0]?.text || '').trim();
+  // A declined call is HTTP 200 and can carry partial text — never save that as a finished section.
+  if (data?.stop_reason === 'refusal') {
+    return { error: 'refused', detail: `Anthropic declined to process this text for ${category.label}. Review the text and try again.` };
+  }
+
+  let section = messageText(data).trim();
   if (!section) return { error: 'empty_result', detail: `Distill returned no text for ${category.label}.` };
   const truncated = data?.stop_reason === 'max_tokens';
   if (truncated) {
@@ -1499,7 +1511,7 @@ export async function distillCategory({ text, category, apiKey, model }) {
   }
   // Length only — NEVER the content (privacy; keeps "Log End-User Data: No" true).
   console.log(`[distill] category=${category.key} extracted (${section.length} chars${truncated ? ', hit token cap → trimmed to clean boundary' : ''})`);
-  // usage returned so the $5 managed trial credit can charge distill's real (sync Haiku) spend per step.
+  // usage returned so the $5 managed trial credit can charge distill's real (sync) spend per step.
   return { section, truncated, usage: data?.usage || null };
 }
 

@@ -32,6 +32,8 @@
  * in index.js / anthropic_client.js.
  */
 
+import { MODEL_PRIMARY, ratesFor } from './anthropic_models.js';
+
 // ── Honest defaults (ledger CAP-3: every defaulted constant is echoed in `assumptions`) ──
 export const DEFAULT_HOURS_PER_DAY = 6; // nominal delivery hours in a working day (≈8h minus standing overhead)
 export const DEFAULT_FOCUS_FACTOR = 0.7; // industry band 0.6–0.8: discount for meetings / context-switch / unplanned work
@@ -1188,27 +1190,32 @@ export const PLAN_SYSTEM_OVERHEAD_TOKENS = 2950;
 export const PLAN_INPUT_TOKENS_PER_FEATURE = 110; // EXPECTED input/feature: signals row + the §8 user_story sub-line (clipped)
 export const PLAN_INPUT_UPPER_PER_FEATURE = 170; // UPPER input/feature: + unclipped names / dense blocked_by / a long user_story (ceiling must hold)
 export const PLAN_OUTPUT_TOKENS_PER_FEATURE = 45; // {feature_id, rank, one-clause rationale}
+// EXPECTED thinking for the whole ranking call (billed as output). PROVISIONAL: a guess, not measured —
+// calibrate against echoed DEV runs. Zero would be certainly wrong on a model that always thinks.
+export const PLAN_EXPECTED_THINKING_TOKENS = 3000;
 export const PLAN_OUTPUT_UPPER_PER_FEATURE = 110; // a verbose rationale ceiling
 
 // The max_tokens the ranking call actually permits — the SINGLE source of truth, imported by
 // rankFeaturesForPlan (the API cap) AND estimatePlanCost (so the displayed "up to ~$X" upper can
 // never sit below what the API may emit → a TRUE ceiling, deep-audit PLAN-04). Keep them in lockstep.
+// PLAN_THINKING_HEADROOM: Opus 5.5 always thinks and thinking counts toward max_tokens. Without it a
+// small backlog's cap (1000 for 5 features) is spent on thinking and the ranking comes back cut off.
+export const PLAN_THINKING_HEADROOM = 16000;
 export function planRankingMaxTokens(n) {
-  return Math.min(8000, 600 + Math.max(0, Number(n) || 0) * 80);
+  return PLAN_THINKING_HEADROOM + Math.min(8000, 600 + Math.max(0, Number(n) || 0) * 80);
 }
 
-export function estimatePlanCost({ featureCount = 0, model = 'claude-sonnet-4-6' } = {}) {
+export function estimatePlanCost({ featureCount = 0, model = MODEL_PRIMARY } = {}) {
   const n = Math.max(0, Number(featureCount) || 0);
   if (n === 0) return { expected_usd: 0, upper_usd: 0, feature_count: 0 };
-  const isHaiku = String(model).startsWith('claude-haiku');
   const BATCH_FACTOR = 0.5; // the ranking runs on the Batches API = 50% of standard sync pricing (2026-06-20)
-  const base = isHaiku ? { input: 1.0, output: 5.0 } : { input: 3.0, output: 15.0 }; // $/Mtok standard
+  const base = ratesFor(model); // $/Mtok standard
   const rate = { input: base.input * BATCH_FACTOR, output: base.output * BATCH_FACTOR };
   const inputExpected = PLAN_SYSTEM_OVERHEAD_TOKENS + n * PLAN_INPUT_TOKENS_PER_FEATURE;
   // UPPER input has headroom (unclipped names + dense deps + a full user_story) so the displayed "up to ~$X"
   // never sits below the echo over REAL input — the PLAN-04 ceiling must hold on the INPUT half too (gate finding).
   const inputUpper = PLAN_SYSTEM_OVERHEAD_TOKENS + n * PLAN_INPUT_UPPER_PER_FEATURE;
-  const expOut = n * PLAN_OUTPUT_TOKENS_PER_FEATURE;
+  const expOut = PLAN_EXPECTED_THINKING_TOKENS + n * PLAN_OUTPUT_TOKENS_PER_FEATURE;
   // upper output = the GREATER of the heuristic and the API's permitted max — so the echo can NEVER exceed
   // the pre-flight "up to" (the ceiling-must-hold policy from the test-case deep audit; PLAN-04).
   const upOut = Math.max(n * PLAN_OUTPUT_UPPER_PER_FEATURE, planRankingMaxTokens(n));
