@@ -31,8 +31,8 @@ const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_BATCHES_URL = 'https://api.anthropic.com/v1/messages/batches';
 const ANTHROPIC_VERSION = '2023-06-01';
 
-export const MODEL_PRIMARY = 'claude-sonnet-4-6';
-export const MODEL_FALLBACK = 'claude-haiku-4-5';
+export const MODEL_PRIMARY = 'claude-opus-5-5';
+export const MODEL_FALLBACK = 'claude-sonnet-5-5';
 
 // Output cap for the per-Story test-case Sonnet batch. 8000 tokens: headroom for the
 // richest/monster stories. Batch is async so the 25s resolver limit binds ONLY on the
