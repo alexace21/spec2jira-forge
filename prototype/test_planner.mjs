@@ -384,7 +384,7 @@ console.log('\nestimatePlanCost:');
   check('0 features → $0', estimatePlanCost({ featureCount: 0 }).expected_usd === 0);
   const e = estimatePlanCost({ featureCount: 39 });
   check('39 features → expected < upper, both finite', e.expected_usd < e.upper_usd && Number.isFinite(e.upper_usd));
-  check('39 features → cost is small (upper < $0.10, expected < $0.05)', e.upper_usd < 0.10 && e.expected_usd < 0.05);
+  check('39 features → cost is small (upper ≤ the $0.28 PLAN_EST_USD hold, expected < $0.10)', e.upper_usd <= 0.28 && e.expected_usd < 0.10);
 }
 
 // ════════════════ 9. planSourceHash (UX-1) ════════════════
@@ -519,11 +519,11 @@ console.log('\ndeep-audit fixes:');
 
   // PLAN-04: pre-flight upper is a TRUE ceiling — at small N it reflects the API max_tokens, not the lower heuristic
   {
-    check('PLAN-04 planRankingMaxTokens(5) = 1000', planRankingMaxTokens(5) === 1000);
-    check('PLAN-04 planRankingMaxTokens caps at 8000', planRankingMaxTokens(200) === 8000);
+    check('PLAN-04 planRankingMaxTokens(5) = 16000 thinking + 1000 answer', planRankingMaxTokens(5) === 17000);
+    check('PLAN-04 planRankingMaxTokens caps at 16000 + 8000', planRankingMaxTokens(200) === 24000);
     const e5 = estimatePlanCost({ featureCount: 5 });
-    // batch-priced (50%): inputUpper=2950+5*170=3800; output upper=max(5*110,1000)=1000 → (3800*1.5 + 1000*7.5)/1e6 = 0.0132
-    check('PLAN-04 small-N upper reflects the max_tokens ceiling (batch-priced ~$0.0132)', approx(e5.upper_usd, 0.0132, 1e-6));
+    // batch-priced (50%): inputUpper=2950+5*170=3800; output upper=max(5*110,17000)=17000 → (3800*2 + 17000*10)/1e6 = 0.1776
+    check('PLAN-04 small-N upper reflects the max_tokens ceiling (batch-priced ~$0.1776)', approx(e5.upper_usd, 0.1776, 1e-6));
     check('PLAN-04 upper > expected', e5.upper_usd > e5.expected_usd);
     // ⭐ the ceiling-must-hold invariant (P12 deep-audit, MEASURED): the pre-flight upper ≥ the echo over a
     // REALISTIC worst-case input — the system prompt MEASURED at ~2170 tok (not the stale 1407) + the global §8
@@ -531,7 +531,7 @@ console.log('\ndeep-audit fixes:');
     const realisticEcho = (m) => {
       const inTok = 2880 + m * 145;            // MEASURED system + ALL global blocks (incl. P12 objective) + per-feature
       const outTok = planRankingMaxTokens(m);  // output pinned at the API max (the upper already concedes this)
-      return (inTok / 1e6) * 1.5 + (outTok / 1e6) * 7.5; // batch-priced Sonnet ($3/$15 × 0.5)
+      return (inTok / 1e6) * 2 + (outTok / 1e6) * 10; // batch-priced Opus 5.5 ($4/$20 × 0.5)
     };
     for (const m of [3, 5, 10, 30]) {
       check(`PLAN-04 ceiling HOLDS — upper ≥ realistic echo (n=${m})`, estimatePlanCost({ featureCount: m }).upper_usd >= realisticEcho(m));
