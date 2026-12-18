@@ -290,8 +290,8 @@ eq(probeLabel('confluence_read'), 'Confluence access', 'probeLabel confluence_re
 eq(probeLabel('jira_project'), 'Jira project', 'probeLabel jira_project');
 eq(probeLabel('kvs_rw'), 'App storage', 'probeLabel kvs_rw');
 eq(probeLabel('weird_probe'), 'weird_probe', 'probeLabel fallback = raw name');
-eq(COST_ANCHOR.typical, '~$0.12', 'COST_ANCHOR typical');
-eq(COST_ANCHOR.max, '~$0.24', 'COST_ANCHOR max');
+eq(COST_ANCHOR.typical, '~$0.25', 'COST_ANCHOR typical');
+eq(COST_ANCHOR.max, '~$0.50', 'COST_ANCHOR max');
 
 // ── summary ───────────────────────────────────────────────────────────────────
 console.log(`\n${pass} passed, ${fail} failed`);
