@@ -189,19 +189,19 @@ console.log('\ndistill admission-guarantees-completion (the HIGH):');
 const STEPS = 6; // DISTILL_CATEGORIES.length in production; the helper is parameterised, so assert on n
 const RUN_EST = distillRunEstimateUsd(STEPS);
 check('run estimate === stepCount × per-step estimate (derived, not an independent constant)', approx(RUN_EST, STEPS * DISTILL_STEP_EST_USD));
-check('run estimate carries no float dust (0.14×6 renders as 0.84, not 0.8400000000000001)', RUN_EST === 0.84);
+check('run estimate carries no float dust (0.27×6 renders as 1.62)', RUN_EST === 1.62);
 check('run estimate is monotonic in stepCount', distillRunEstimateUsd(7) > RUN_EST && distillRunEstimateUsd(1) < RUN_EST);
 // The old constant, pinned as a regression: $0.10 admitted a run that needed $0.12.
 check('REGRESSION: the retired independent $0.10 figure was SHORT of the real pipeline cost', 0.1 < STEPS * DISTILL_STEP_EST_USD);
 // ⭐ THE INVARIANT, walked end-to-end. Admit with EXACTLY the run estimate available, then run every
-// step charging the TRUE per-step worst case ($0.134 — at or below the $0.14 admission figure by design).
+// step charging the TRUE per-step worst case ($0.268 — at or below the $0.27 admission figure by design).
 // No step may be blocked. (Under the old numbers, starting from $0.10 this walk blocked at step 6.)
-// ⚠ $0.134 is the WORST CASE from the DISTILL_STEP_EST_USD derivation, not a typical cost: the 40,000-char
+// ⚠ $0.268 is the WORST CASE from the DISTILL_STEP_EST_USD derivation, not a typical cost: the 40,000-char
 // clip bounded as UTF-8 bytes (≤120K tokens) + ~10K tokens of fixed prompt + 800 output tokens, priced at
-// sync (un-batched) Haiku $1/$5 per MTok. The retired $0.016 assumed 4 chars/token — an English-prose
+// sync (un-batched) Sonnet 5.5 $2/$10 per MTok. The retired $0.016 assumed 4 chars/token — an English-prose
 // average, not a bound — so it sat BELOW real Cyrillic/CJK/dense-technical steps and the walk below
 // "passed" while the live invariant did not hold. Keep this at or under DISTILL_STEP_EST_USD.
-const TRUE_STEP_COST = 0.134; // the grounded worst case from the DISTILL_STEP_EST_USD derivation
+const TRUE_STEP_COST = 0.268; // the grounded worst case from the DISTILL_STEP_EST_USD derivation
 check('the modelled worst-case step cost is genuinely covered by the admission figure', TRUE_STEP_COST <= DISTILL_STEP_EST_USD);
 // Amounts are rounded to 6 dp after each step so the MODEL asserts the intended arithmetic rather than
 // IEEE-754 accumulation dust (0.12 − 6×0.02 drifts to −1.7e-17 and would fake a block on the last step).

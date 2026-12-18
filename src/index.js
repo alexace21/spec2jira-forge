@@ -1292,7 +1292,7 @@ resolver.define('distillStep', async ({ payload, context }) => {
   //
   // ⚠ THIS IS A BACKSTOP, NOT A SECOND ADMISSION TEST (audit HIGH, 2026-07-25). The session gate admits
   // on `distillRunEstimateUsd(DISTILL_CATEGORIES.length)` = stepCount × THIS figure, and the per-step
-  // WORST CASE ($0.134 — bounded from the 40,000-char clip in the DISTILL_STEP_EST_USD derivation) is at
+  // WORST CASE ($0.268 — bounded from the 40,000-char clip in the DISTILL_STEP_EST_USD derivation) is at
   // or below this figure — so an admitted run always has enough left for every one of its
   // own steps and this gate CANNOT fire on a solo run. (It used to: $0.10 admitted the run while 6 × $0.02
   // = $0.12 was needed, so step 5 or 6 could be refused after we had already paid for steps 1-4.) What it
@@ -1405,7 +1405,7 @@ resolver.define('distillStep', async ({ payload, context }) => {
   // real spend). A missing/unusable `usage` echo leaves the conservative hold standing.
   let actualUsd = null;
   if (keySource === 'managed' && result.usage) {
-    const stepCost = estimateCost(result.usage, MODEL_FALLBACK, { batch: false }); // sync Haiku — NOT batched
+    const stepCost = estimateCost(result.usage, MODEL_FALLBACK, { batch: false }); // sync — NOT batched
     if (stepCost && Number.isFinite(stepCost.total_usd)) actualUsd = stepCost.total_usd;
   }
 
@@ -1413,7 +1413,7 @@ resolver.define('distillStep', async ({ payload, context }) => {
   s.sections[category.key] = { text: result.section, truncated: !!result.truncated };
   // [diag Phase 5, §7-deferred] same opaque-throw fix as startDistillSession: the section
   // write failing means THIS step's output was not persisted — structured per-step error
-  // (session KEPT, the FE retry handle re-runs this step; one repeated Haiku call, correct
+  // (session KEPT, the FE retry handle re-runs this step; one repeated model call, correct
   // semantics — the unsaved section must be re-extracted).
   try {
     await kvs.set(key, s);
@@ -1431,9 +1431,9 @@ resolver.define('distillStep', async ({ payload, context }) => {
     return { error: 'kvs_write_failed', detail: 'Could not store the distill session in Forge storage. Please try again.', step, label: category.label };
   }
 
-  // $5 managed trial credit — settle THIS step's hold to its real (sync Haiku) cost. Distill is a
+  // $5 managed trial credit — settle THIS step's hold to its real (sync) cost. Distill is a
   // 6-step SYNC pipeline (no batch/finalize), so hold-and-settle happens inside the one invocation;
-  // NO marker, because each distillStep invocation is a distinct real Haiku call and a retry after a
+  // NO marker, because each distillStep invocation is a distinct real model call and a retry after a
   // lost response IS new spend (a marker would wrongly no-op it → under-count → our margin leak).
   // Managed only; a no-op for BYOK. Fail-safe (never breaks the step — the section is already saved).
   await settleManagedHold(keySource, heldUsd, actualUsd);
@@ -2066,7 +2066,7 @@ function dedupeSharedAcceptanceCriteria(breakdown) {
  * Forge UI polls pollJobStatus за batch lifecycle progress + results.
  *
  * Payload: { pageId, modelMode? }
- *   modelMode: 'primary' (Sonnet 4.6, default) | 'fallback' (Haiku 4.5)
+ *   modelMode: 'primary' (Opus 5.5, default) | 'fallback' (Sonnet 5.5)
  */
 resolver.define('startGeneration', async ({ payload, context }) => {
   const { pageId, modelMode, contextProfileId } = payload || {};
@@ -2739,6 +2739,13 @@ resolver.define('pollJobStatus', async ({ payload, context }) => {
         if (freshAfterFetch && (freshAfterFetch.status === 'completed' || freshAfterFetch.status === 'failed')) {
           return freshAfterFetch;
         }
+        // $5 managed trial credit — a truncated / refused / unparseable result was still billed, so settle
+        // the submit hold to the echoed ACTUAL here too (a run that hits the output cap costs more than the
+        // hold). Same marker as the success path → charged once. No usage echo ⇒ the hold stands.
+        if (fetchResult.usage) {
+          const failedCost = estimateCost(fetchResult.usage, job.model || MODEL_PRIMARY, { batch: true });
+          await reconcileManagedCredit(job, `bd:${jobId}`, failedCost.total_usd);
+        }
         const failed = {
           ...job,
           status: 'failed',
@@ -2824,12 +2831,14 @@ resolver.define('pollJobStatus', async ({ payload, context }) => {
       // sequencing and creates false confidence (§11). Fail-safe — non-fatal.
       try {
         // Cycle-repair LLM call reuses the job's key (Managed ⇒ our key, same as submit).
-        const cycleUsage = await verifyAndRepairCycles(breakdown, jobApiKey, fetchResult.model);
+        // Runs on MODEL_FALLBACK, not the job's model: these are SYNC calls inside the 25s resolver, and
+        // the primary model always thinks first.
+        const cycleUsage = await verifyAndRepairCycles(breakdown, jobApiKey, MODEL_FALLBACK);
         // $5 managed trial credit — cycle-repair is EXTRA managed spend not in fetchResult.usage (so the
         // breakdown reconcile above missed it). Meter it separately (managed only; sync calls → {batch:false};
         // its own marker cyc:<jobId>). Audit MED fix — previously an unmetered leak (bounded, but real).
         if (job.keySource === 'managed' && cycleUsage) {
-          const cycCost = estimateCost(cycleUsage, fetchResult.model, { batch: false });
+          const cycCost = estimateCost(cycleUsage, MODEL_FALLBACK, { batch: false });
           // Direct charge (NO marker): cycle-repair is a set of SYNC calls; if a rare re-run (double-KVS-fail
           // or concurrent double-poll) re-incurs the cost, that is real new spend that must be charged. A marker
           // would drop it (under-count = margin leak, wrong polarity). Over-count on a race is the SAFE polarity.
@@ -4350,7 +4359,7 @@ resolver.define('kanbanRankStep', async ({ payload, context }) => {
 });
 
 // ════════════════════════════════════════════════════════════════
-// TEST-CASE GENERATION — Sonnet 4.6 + Anthropic Batches API (P3)
+// TEST-CASE GENERATION — MODEL_PRIMARY + Anthropic Batches API (P3)
 //
 // Architecture mirrors the breakdown batch lifecycle exactly (startGeneration →
 // pollJobStatus → getResults). Cloned per TESTCASE-GENERATION-DESIGN.md §3.
@@ -4610,8 +4619,8 @@ resolver.define('startTestCaseGeneration', async ({ payload, context }) => {
     // Shared pre-flight stopper (managedRunBlocker) — the SAME two gates test-gen has always run, now via the
     // one helper every managed surface uses (no drift): SOFT = the EXPECTED cost must fit the remaining grant;
     // HARD = test-gen is the ONE surface whose ACTUAL can be 16-22× the expected (low-AC stories each near the
-    // 24K cap) and the reconcile charges the full echoed actual, so its WORST case (projection.upper) must not
-    // breach the $10 absolute ceiling — keeping $10 a true per-install cap on the only surface that can blow it.
+    // output cap) and the reconcile charges the full echoed actual, so its WORST case (projection.upper) must not
+    // breach the absolute ceiling (TRIAL_HARD_CEILING_USD) — keeping it a true per-install cap on the only surface that can blow it.
     const blocker = managedRunBlocker({ keySource, availableUsd: trial?.available, spentUsd: trial?.spent, estimateUsd: tcCreditEstimate, upperUsd: projection.upper_usd });
     if (blocker) {
       console.log(`[startTCGen] managed trial credit gate (${blocker.reason}): need≈$${blocker.estimateUsd.toFixed(2)} avail≈$${blocker.availableUsd.toFixed(2)} → BYOK ref=${jobId}`);

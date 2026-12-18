@@ -7661,7 +7661,7 @@ function SetupScreen({ message, onOpenSettings, trialActive, setupKind }) {
         </ol>
         {!isProjectKey && (
           <p style={{ ...TYPE.micro, marginTop: 8, fontStyle: "italic" }}>
-            Powered by Claude Sonnet 4.6 — your page content flows directly from
+            Powered by Claude Opus 5.5 — your page content flows directly from
             Forge to the Anthropic API using your own key. No data on Spec2Tickets
             servers.
           </p>
